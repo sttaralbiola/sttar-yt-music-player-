@@ -2,6 +2,7 @@ import os
 import re
 import json
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -19,14 +20,17 @@ MAX_SECONDS = int(os.environ.get("MAX_SECONDS", 900))  # skip videos longer than
 MAX_CACHED_TRACKS = 40
 MAX_CACHED_VIDEOS = 10  # video files are much bigger than the mp3s
 
-# Small video for the cover (the cover is tiny, so 240p/360p is plenty). WebM (VP9) plays in
-# Roblox's VideoFrame; AV1 is skipped because Roblox can't play it. Video only, no ffmpeg needed.
-VIDEO_FORMAT = (
-    "bestvideo[height<=240][ext=webm]"
-    "/bestvideo[height<=360][ext=webm]"
-    "/bestvideo[height<=360][vcodec!^=av01]"
-    "/worstvideo[vcodec!^=av01]"
-)
+# Small video for the cover (the cover is tiny, so 240p/360p is plenty). Video only, no audio.
+# The player tries "webm" first and "mp4" (H.264) second: phones often can't decode VP9 WebM.
+# AV1 is never used because Roblox can't play it.
+VIDEO_FORMATS = {
+    "webm": "bestvideo[height<=240][ext=webm]/bestvideo[height<=360][ext=webm]",
+    "mp4": (
+        "bestvideo[height<=240][vcodec^=avc1][ext=mp4]"
+        "/bestvideo[height<=360][vcodec^=avc1][ext=mp4]"
+        "/worstvideo[vcodec^=avc1][ext=mp4]"
+    ),
+}
 
 _locks = {}
 _locks_guard = threading.Lock()
@@ -120,12 +124,32 @@ def make_hook(key, start, end):
     return hook
 
 
-def find_video_file(vid):
-    prefix = vid + ".video."
-    for name in os.listdir(CACHE):
-        if name.startswith(prefix) and os.path.splitext(name)[1].lower() in (".webm", ".mp4", ".mkv"):
-            return os.path.join(CACHE, name)
-    return None
+def find_video_file(vid, fmt):
+    path = os.path.join(CACHE, vid + ".video." + fmt)
+    return path if os.path.exists(path) else None
+
+
+def faststart(path):
+    """Rewrite an MP4 (no re-encoding) so the index is at the start and it isn't fragmented.
+    YouTube's DASH MP4s are fragmented, which some players can't open."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return
+    tmp = path + ".fs"
+    try:
+        subprocess.run(
+            [ffmpeg, "-y", "-loglevel", "error", "-i", path, "-c", "copy",
+             "-movflags", "+faststart", "-f", "mp4", tmp],
+            check=True,
+            timeout=60,
+        )
+        os.replace(tmp, path)
+    except Exception as e:
+        print("faststart error:", e)
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
 
 @app.route("/")
@@ -348,21 +372,22 @@ def progress():
 def video():
     url = request.args.get("url", "")
     vid = video_id(url) if is_youtube(url) else None
-    if not vid:
+    fmt = request.args.get("fmt", "webm")
+    if not vid or fmt not in VIDEO_FORMATS:
         abort(400)
 
     canonical = "https://www.youtube.com/watch?v=" + vid
     pkey = "v:" + vid
 
-    if not find_video_file(vid):
+    if not find_video_file(vid, fmt):
         _progress.pop(pkey, None)
 
-    with _lock_for("v" + vid):
-        path = find_video_file(vid)
+    with _lock_for("v" + vid + fmt):
+        path = find_video_file(vid, fmt)
         if not path:
             _set_progress(pkey, "starting", 3)
             opts = {
-                "format": VIDEO_FORMAT,
+                "format": VIDEO_FORMATS[fmt],
                 "outtmpl": os.path.join(CACHE, vid + ".video.%(ext)s"),
                 "noplaylist": True,
                 "quiet": True,
@@ -388,15 +413,16 @@ def video():
                     return Response("blocked", status=503)
                 return Response("error", status=500)
 
-            path = find_video_file(vid)
+            path = find_video_file(vid, fmt)
             if not info or not path:
                 _progress.pop(pkey, None)
                 return Response("too long or unavailable", status=413)
+            if fmt == "mp4":
+                faststart(path)
             prune_cache()
             _set_progress(pkey, "ready", 100)
 
-    mime = "video/mp4" if path.lower().endswith(".mp4") else "video/webm"
-    return send_file(path, mimetype=mime)
+    return send_file(path, mimetype="video/mp4" if fmt == "mp4" else "video/webm")
 
 
 if __name__ == "__main__":
