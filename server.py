@@ -4,6 +4,7 @@ import json
 import shutil
 import tempfile
 import threading
+import time
 from urllib.parse import quote
 
 import yt_dlp
@@ -16,6 +17,16 @@ os.makedirs(CACHE, exist_ok=True)
 
 MAX_SECONDS = int(os.environ.get("MAX_SECONDS", 900))  # skip videos longer than 15 min
 MAX_CACHED_TRACKS = 40
+MAX_CACHED_VIDEOS = 10  # video files are much bigger than the mp3s
+
+# Small video for the cover (the cover is tiny, so 240p/360p is plenty). WebM (VP9) plays in
+# Roblox's VideoFrame; AV1 is skipped because Roblox can't play it. Video only, no ffmpeg needed.
+VIDEO_FORMAT = (
+    "bestvideo[height<=240][ext=webm]"
+    "/bestvideo[height<=360][ext=webm]"
+    "/bestvideo[height<=360][vcodec!^=av01]"
+    "/worstvideo[vcodec!^=av01]"
+)
 
 _locks = {}
 _locks_guard = threading.Lock()
@@ -65,13 +76,56 @@ def looks_blocked(msg):
 def prune_cache():
     files = [os.path.join(CACHE, f) for f in os.listdir(CACHE)]
     files = [f for f in files if os.path.isfile(f)]
-    files.sort(key=os.path.getmtime, reverse=True)
-    # every track has an .mp3 and a .json file
-    for f in files[MAX_CACHED_TRACKS * 2:]:
-        try:
-            os.remove(f)
-        except OSError:
-            pass
+    videos = [f for f in files if ".video." in os.path.basename(f)]
+    others = [f for f in files if f not in set(videos)]
+    # every track has an .mp3 and a .json file; videos are kept separately because they are big
+    for group, keep in ((others, MAX_CACHED_TRACKS * 2), (videos, MAX_CACHED_VIDEOS)):
+        group.sort(key=os.path.getmtime, reverse=True)
+        for f in group[keep:]:
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+
+
+# ---- download progress (the player polls /progress while /audio or /video is working) ----
+_progress = {}  # "a:<id>" (audio) or "v:<id>" (video) -> {"stage", "pct", "t"}
+
+
+def _set_progress(key, stage, pct):
+    now = time.time()
+    _progress[key] = {"stage": stage, "pct": int(max(0, min(100, pct))), "t": now}
+    if len(_progress) > 200:  # forget old entries
+        for k in [k for k, v in _progress.items() if now - v["t"] > 600]:
+            _progress.pop(k, None)
+
+
+def make_hook(key, start, end):
+    """yt-dlp progress hook: maps the download to the start..end percent range."""
+
+    def hook(d):
+        status = d.get("status")
+        if status == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate")
+            if total:
+                frac = (d.get("downloaded_bytes") or 0) / total
+            elif d.get("fragment_count"):
+                frac = (d.get("fragment_index") or 0) / d["fragment_count"]
+            else:
+                return
+            _set_progress(key, "downloading", start + (end - start) * min(frac, 1.0))
+        elif status == "finished":
+            _set_progress(key, "converting", end)
+
+    return hook
+
+
+def find_video_file(vid):
+    prefix = vid + ".video."
+    for name in os.listdir(CACHE):
+        if name.startswith(prefix) and os.path.splitext(name)[1].lower() in (".webm", ".mp4", ".mkv"):
+            return os.path.join(CACHE, name)
+    return None
 
 
 @app.route("/")
@@ -203,9 +257,14 @@ def audio():
     canonical = "https://www.youtube.com/watch?v=" + vid
     mp3 = os.path.join(CACHE, vid + ".mp3")
     meta_path = os.path.join(CACHE, vid + ".json")
+    pkey = "a:" + vid
+
+    if not os.path.exists(mp3):
+        _progress.pop(pkey, None)  # forget an old "ready" so the player doesn't see it
 
     with _lock_for(vid):
         if not os.path.exists(mp3):
+            _set_progress(pkey, "starting", 3)
             opts = {
                 "format": "bestaudio/best",
                 "outtmpl": os.path.join(CACHE, vid + ".%(ext)s"),
@@ -217,6 +276,7 @@ def audio():
                 "match_filter": yt_dlp.utils.match_filter_func(
                     f"duration < {MAX_SECONDS}"
                 ),
+                "progress_hooks": [make_hook(pkey, 8, 85)],
                 "postprocessors": [
                     {
                         "key": "FFmpegExtractAudio",
@@ -234,11 +294,13 @@ def audio():
                     info = ydl.extract_info(canonical, download=True)
             except Exception as e:
                 print("Download error:", e)
+                _progress.pop(pkey, None)
                 if looks_blocked(str(e)):
                     return Response("blocked", status=503)
                 return Response("error", status=500)
 
             if not info or not os.path.exists(mp3):
+                _progress.pop(pkey, None)
                 return Response("too long or unavailable", status=413)
 
             with open(meta_path, "w", encoding="utf-8") as f:
@@ -251,6 +313,7 @@ def audio():
                     f,
                 )
             prune_cache()
+            _set_progress(pkey, "ready", 100)
 
     meta = {}
     try:
@@ -265,6 +328,75 @@ def audio():
     resp.headers["X-Duration"] = str(meta.get("duration", 0))
     resp.headers["Access-Control-Expose-Headers"] = "X-Title, X-Channel, X-Duration"
     return resp
+
+
+@app.route("/progress")
+def progress():
+    vid = request.args.get("id", "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
+        abort(400)
+    key = ("v:" if request.args.get("kind") == "video" else "a:") + vid
+    info = _progress.get(key)
+    resp = jsonify(
+        {"stage": info["stage"], "pct": info["pct"]} if info else {"stage": "idle", "pct": 0}
+    )
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route("/video")
+def video():
+    url = request.args.get("url", "")
+    vid = video_id(url) if is_youtube(url) else None
+    if not vid:
+        abort(400)
+
+    canonical = "https://www.youtube.com/watch?v=" + vid
+    pkey = "v:" + vid
+
+    if not find_video_file(vid):
+        _progress.pop(pkey, None)
+
+    with _lock_for("v" + vid):
+        path = find_video_file(vid)
+        if not path:
+            _set_progress(pkey, "starting", 3)
+            opts = {
+                "format": VIDEO_FORMAT,
+                "outtmpl": os.path.join(CACHE, vid + ".video.%(ext)s"),
+                "noplaylist": True,
+                "quiet": True,
+                "no_warnings": True,
+                "socket_timeout": 20,
+                "retries": 2,
+                "match_filter": yt_dlp.utils.match_filter_func(
+                    f"duration < {MAX_SECONDS}"
+                ),
+                "progress_hooks": [make_hook(pkey, 8, 95)],
+            }
+            if os.path.exists(COOKIES_COPY):
+                opts["cookiefile"] = COOKIES_COPY
+            if JS_RUNTIMES:
+                opts["js_runtimes"] = JS_RUNTIMES
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(canonical, download=True)
+            except Exception as e:
+                print("Video download error:", e)
+                _progress.pop(pkey, None)
+                if looks_blocked(str(e)):
+                    return Response("blocked", status=503)
+                return Response("error", status=500)
+
+            path = find_video_file(vid)
+            if not info or not path:
+                _progress.pop(pkey, None)
+                return Response("too long or unavailable", status=413)
+            prune_cache()
+            _set_progress(pkey, "ready", 100)
+
+    mime = "video/mp4" if path.lower().endswith(".mp4") else "video/webm"
+    return send_file(path, mimetype=mime)
 
 
 if __name__ == "__main__":
